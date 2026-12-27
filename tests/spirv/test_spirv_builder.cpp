@@ -197,4 +197,103 @@ void testSpirvCbvStorageClass() {
   }
 }
 
+
+void testSpirvSampleLodAfterDiscard() {
+  for (bool loop : { false, true }) {
+    for (bool discard : { false, true }) {
+      Builder builder;
+      auto entry = test_api::setupTestFunction(builder, ShaderStage::ePixel);
+      auto start = builder.add(Op::Label());
+      auto zero = builder.makeConstant(0.0f);
+      auto index = builder.makeConstant(0u);
+      auto cond = builder.makeConstant(false);
+
+      if (loop) {
+        auto header = builder.add(Op::Label());
+        auto body = builder.add(Op::Label());
+        auto merge = builder.add(Op::Label());
+        builder.addBefore(header, Op::Branch(header));
+        builder.addBefore(body, Op::BranchConditional(cond, body, merge));
+        builder.addBefore(merge, Op::Branch(header));
+        builder.rewriteOp(header, Op::LabelLoop(merge, body));
+        start = merge;
+      }
+
+      auto image = [&] (uint32_t slot) {
+        auto srv = builder.add(Op::DclSrv(ScalarType::eF32, entry, 0u, slot, 1u, ResourceKind::eImage2D));
+        return builder.add(Op::DescriptorLoad(ScalarType::eSrv, srv, index));
+      };
+
+      auto sampler = [&] (uint32_t slot) {
+        auto decl = builder.add(Op::DclSampler(entry, 0u, slot, 1u));
+        return builder.add(Op::DescriptorLoad(ScalarType::eSampler, decl, index));
+      };
+
+      auto coord = builder.add(Op::CompositeConstruct(Type(ScalarType::eF32, 2u), zero, zero));
+      auto sample = [&] (SsaDef tex, SsaDef smp, SsaDef lod) {
+        return builder.add(Op::ImageSample(Type(ScalarType::eF32, 4u),
+          tex, smp, SsaDef(), coord, SsaDef(), lod, SsaDef(), SsaDef(), SsaDef(), SsaDef(), SsaDef()));
+      };
+
+      auto shared = sampler(0u);
+      auto other = sampler(1u);
+      auto tex = image(1u);
+      auto color = sample(image(0u), shared, zero);
+      auto red = builder.add(Op::CompositeExtract(ScalarType::eF32, color, index));
+      auto test = builder.add(Op::FLt(ScalarType::eBool, red, zero));
+
+      if (discard) {
+        auto kill = builder.add(Op::Label());
+        builder.add(Op::Demote());
+        auto merge = builder.add(Op::Label());
+        builder.rewriteOp(start, Op::LabelSelection(merge));
+        builder.addBefore(kill, Op::BranchConditional(test, kill, merge));
+        builder.addBefore(merge, Op::Branch(merge));
+        start = merge;
+      }
+
+      auto branch = builder.add(Op::Label());
+      sample(tex, shared, zero);
+      sample(tex, other, zero);
+      sample(tex, shared, builder.makeConstant(1.0f));
+      sample(tex, shared, red);
+      auto end = builder.add(Op::Label());
+      builder.rewriteOp(start, Op::LabelSelection(end));
+      builder.addBefore(branch, Op::BranchConditional(test, branch, end));
+      builder.addBefore(end, Op::Branch(end));
+      sample(tex, shared, zero);
+      builder.add(Op::Return());
+
+      for (bool enabled : { false, true }) {
+        SpirvBuilder::Options options = { };
+        options.nvSampleLodAfterDiscard = enabled;
+        auto binary = buildSpirv(builder, options);
+
+        std::unordered_map<uint32_t, uint32_t> constants;
+        std::vector<uint32_t> lods;
+
+        for (size_t i = 5u; i < binary.size(); i += binary[i] >> 16u) {
+          auto op = spv::Op(binary[i] & 0xffffu);
+
+          if (op == spv::OpConstant)
+            constants[binary[i + 2u]] = binary[i + 3u];
+          if (op == spv::OpImageSampleExplicitLod)
+            lods.push_back(binary[i + 6u]);
+        }
+
+        ok(lods.size() == 6u);
+        if (lods.size() != 6u)
+          continue;
+
+        ok(constants.at(lods[0]) == 0u);
+        ok(constants.at(lods[1]) == (enabled && loop && discard ? 0x80000000u : 0u));
+        ok(lods[2] == lods[0]);
+        ok(constants.at(lods[3]) == 0x3f800000u);
+        ok(!constants.count(lods[4]));
+        ok(lods[5] == lods[0]);
+      }
+    }
+  }
+}
+
 }

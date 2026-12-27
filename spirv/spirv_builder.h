@@ -58,6 +58,8 @@ public:
     /** Zero-initialize scratch variables. Useful in case games rely on
      *  undefined behaviour, but may cause perf issues in some cases. */
     bool zeroInitializeScratch = false;
+    /** Work around incorrect texture handle allocation on NVIDIA descriptor heaps. */
+    bool nvSampleLodAfterDiscard = false;
   };
 
   explicit SpirvBuilder(const ir::Builder& builder, ResourceMapping& mapping, const Options& options);
@@ -130,6 +132,10 @@ private:
 
   struct {
     ir::Op blockLabel = { };
+    bool hasLoop = false;
+    uint32_t demoteCount = 0u;
+    /* Number of demotes emitted at the first sample with each sampler. */
+    std::unordered_map<ir::SsaDef, uint32_t> samplerFirstUse;
   } m_structure;
 
   struct {
@@ -247,6 +253,8 @@ private:
   void emitImageStore(const ir::Op& op);
 
   void emitImageAtomic(const ir::Op& op);
+
+  bool isConditionalBlock() const;
 
   void emitImageSample(const ir::Op& op);
 

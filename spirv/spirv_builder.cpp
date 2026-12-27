@@ -2024,6 +2024,22 @@ void SpirvBuilder::emitImageAtomic(const ir::Op& op) {
 }
 
 
+bool SpirvBuilder::isConditionalBlock() const {
+  auto [a, b] = m_builder.getUses(m_structure.blockLabel.getDef());
+  bool conditional = false;
+
+  for (auto use = a; use != b; use++) {
+    /* A selection merge can also be a target of its own branch. */
+    if (use->getOpCode() == ir::OpCode::eLabel)
+      return false;
+
+    conditional |= use->getOpCode() == ir::OpCode::eBranchConditional;
+  }
+
+  return conditional;
+}
+
+
 void SpirvBuilder::emitImageSample(const ir::Op& op) {
   auto imageDef = ir::SsaDef(op.getOperand(0u));
   auto samplerDef = ir::SsaDef(op.getOperand(1u));
@@ -2102,6 +2118,21 @@ void SpirvBuilder::emitImageSample(const ir::Op& op) {
     : (isExplicitLod
       ? (isSparse ? spv::OpImageSparseSampleExplicitLod : spv::OpImageSampleExplicitLod)
       : (isSparse ? spv::OpImageSparseSampleImplicitLod : spv::OpImageSampleImplicitLod));
+
+  if (m_options.nvSampleLodAfterDiscard && m_structure.hasLoop && m_builder.getUseCount(samplerDef) > 1u) {
+    auto first = m_structure.samplerFirstUse.try_emplace(samplerDef, m_structure.demoteCount).first;
+
+    if (first->second != m_structure.demoteCount && opCode == spv::OpImageSampleExplicitLod &&
+        imageOperands.flags == spv::ImageOperandsLodMask && isConditionalBlock()) {
+      const auto& lod = m_builder.getOp(lodIndexDef);
+
+      /* NVIDIA 621 can use a uniform handle as a GPR in TEX.B.LZ when a
+       * sampler spans a discard. Negative zero selects the same mip but
+       * keeps the explicit LOD operand and the handle transfer. */
+      if (lod.isConstant() && lod.getType() == ir::ScalarType::eF32 && uint32_t(lod.getOperand(0u)) == 0u)
+        imageOperands.lodIndex = makeConstF32(-0.0f);
+    }
+  }
 
   /* Emit actual image sample instruction */
   auto id = getIdForDef(op.getDef());
@@ -2675,6 +2706,7 @@ void SpirvBuilder::emitStructuredInfo(const ir::Op& op) {
     } break;
 
     case ir::Construct::eStructuredLoop: {
+      m_structure.hasLoop = true;
       pushOp(m_code, spv::OpLoopMerge,
         getIdForDef(ir::SsaDef(op.getOperand(0u))),
         getIdForDef(ir::SsaDef(op.getOperand(1u))), 0u);
@@ -2732,6 +2764,7 @@ void SpirvBuilder::emitGsEmit(const ir::Op& op) {
 
 
 void SpirvBuilder::emitDemote() {
+  m_structure.demoteCount++;
   enableCapability(spv::CapabilityDemoteToHelperInvocation);
 
   pushOp(m_code, spv::OpDemoteToHelperInvocation);
@@ -3036,6 +3069,8 @@ void SpirvBuilder::emitDebugPushDataName(const PushDataInfo& pushData, uint32_t 
 
 
 void SpirvBuilder::emitFunction(const ir::Op& op) {
+  m_structure = { };
+
   uint32_t funcId = getIdForDef(op.getDef());
   emitDebugName(op.getDef(), funcId);
 
